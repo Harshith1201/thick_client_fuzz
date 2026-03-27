@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# Session outputs
+fuzz_report_*.json
+monitor_session_*.json
+ipc_monitor_*.json
+session_*.json
+crash_session_*.json
+cli_delivery_*.json
+
+# Temp
+repo_export/
+*.tmp
+*.log
+
+# VS Code
+.vscode/
