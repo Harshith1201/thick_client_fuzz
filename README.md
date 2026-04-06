@@ -24,6 +24,9 @@ fuzz_leveldb.py            <- Standalone LevelDB CLI fuzzer
 |------|---------|
 | `--inspect` | Capture EIP, registers, hex dump at crash time |
 | `--adaptive` | Generate mutations guided by probe results |
+| `--stability-mode` | Prioritize near-crash payloads (hang/CPU/slowdown) for mutation |
+| `--stability-threshold` | Near-crash selection threshold (default: 0.45) |
+| `--stability-budget` | Mutation intensity for near-crash seeds (conservative/balanced/aggressive) |
 | `--cli-cmd-template` | Wrap payload in command format for any CLI |
 
 ## Setup
@@ -41,6 +44,9 @@ python fuzzer.py "vulnserver" --framework cli --cli-mode socket --host 127.0.0.1
 
 # Postman
 python fuzzer.py "Postman" --framework electron --cdp-port 9222 --commit enter --payloads payloads\postman_crash_payloads.py --adaptive
+
+# Near-crash guided mutation mode
+python fuzzer.py "Postman" --framework electron --cdp-port 9222 --commit enter --payloads payloads\postman_crash_payloads.py --adaptive --stability-mode --stability-threshold 0.45 --stability-budget balanced
 
 # LevelDB standalone
 python fuzz_leveldb.py --db C:\path\to\db --mode key
@@ -62,3 +68,12 @@ pywinauto pywin32 psutil pandas openpyxl websocket-client requests
 ```
 
 All testing on authorised targets only.
+
+## Crash Attribution Output
+
+Each session now also writes `crash_correlation_<session_id>.json` with per-crash mapping to:
+- payload id
+- input field id/name/index (when available)
+- event and delivery timestamps
+- confidence score
+- optional crash inspector details (exception code/address/offset)

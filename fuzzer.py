@@ -101,6 +101,11 @@ CRASH_WAIT      = 0.5    # extra wait after suspected crash
 SPIKE_SCORE     = 1      # ≥ N cpu spikes = interesting
 HANG_SCORE      = 1      # ≥ N hangs      = interesting
 
+# Stability mode defaults
+DEFAULT_STABILITY_THRESHOLD = 0.45
+SLOW_DELIVERY_THRESHOLD_MS  = 350
+CRASH_ATTR_WINDOW_SEC       = 3.0
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # HELPERS
@@ -160,6 +165,9 @@ class Fuzzer:
         cli_cmd_template: str = None,     # wrap payload: "set fuzzkey {payload}\n"
         inspect:        bool = False,     # attach crash inspector (Windows Debug API)
         adaptive:       bool = False,     # enable adaptive mutation after probe
+        stability_mode: bool = False,     # mutate near-crash payloads too
+        stability_threshold: float = DEFAULT_STABILITY_THRESHOLD,
+        stability_budget: str = 'balanced',
     ):
         self.window_title  = window_title
         self.session_id    = session_id
@@ -183,6 +191,9 @@ class Fuzzer:
         self.cli_cmd_template = cli_cmd_template
         self.inspect          = inspect
         self.adaptive         = adaptive
+        self.stability_mode   = stability_mode
+        self.stability_threshold = stability_threshold
+        self.stability_budget = stability_budget
 
         # Built during run
         self.crasher:      Optional[object]         = None
@@ -195,6 +206,8 @@ class Fuzzer:
         self.probe_results:    List[Dict] = []   # per-payload probe outcomes
         self.triage_results:   Dict       = {}   # classified buckets
         self.amplify_results:  List[Dict] = []   # per-payload amplification
+        self.stability_selected: List[Dict] = []
+        self.crash_correlation: List[Dict] = []
 
         # Final report
         self.report: Dict = {}
@@ -418,6 +431,16 @@ class Fuzzer:
                 'score':           self._score(crashed, hung, spiked),
                 'timestamp':       ts(),
             }
+
+            stability_score, stability_signals = self._stability_score(
+                crashed=crashed,
+                hung=hung,
+                spiked=spiked,
+                new_events=new_events,
+                run_rec=run_rec,
+            )
+            result['stability_impact_score'] = stability_score
+            result['stability_signals'] = stability_signals
             self.probe_results.append(result)
 
             if crashed:
@@ -540,6 +563,201 @@ class Fuzzer:
         if hung:    return 2
         if spiked:  return 1
         return 0
+
+    def _delivery_latency_metrics(self, run_rec: Dict) -> Dict:
+        deliveries = run_rec.get('deliveries', []) if run_rec else []
+        durs = [int(d.get('duration_ms', 0)) for d in deliveries if d.get('duration_ms') is not None]
+        if not durs:
+            return {
+                'delivery_count': 0,
+                'delivery_max_ms': 0,
+                'delivery_avg_ms': 0.0,
+                'delivery_slow': False,
+            }
+        avg_ms = round(sum(durs) / len(durs), 2)
+        max_ms = max(durs)
+        return {
+            'delivery_count': len(durs),
+            'delivery_max_ms': max_ms,
+            'delivery_avg_ms': avg_ms,
+            'delivery_slow': max_ms >= SLOW_DELIVERY_THRESHOLD_MS or avg_ms >= (SLOW_DELIVERY_THRESHOLD_MS * 0.75),
+        }
+
+    def _stability_score(self, crashed: bool, hung: bool, spiked: bool, new_events: List[Dict], run_rec: Dict) -> Tuple[float, Dict]:
+        signals = {
+            'cpu_near_spike': False,
+            'cpu_sustained': False,
+            'slow_delivery': False,
+            'hang': bool(hung),
+            'cpu_spike': bool(spiked),
+            'crash': bool(crashed),
+        }
+
+        near_spike_count = 0
+        sustained_count = 0
+        for e in new_events or []:
+            kind = e.get('kind')
+            if kind == 'CPU_NEAR_SPIKE':
+                near_spike_count += 1
+            elif kind == 'CPU_SUSTAINED_HIGH':
+                sustained_count += 1
+
+        signals['cpu_near_spike'] = near_spike_count > 0
+        signals['cpu_sustained'] = sustained_count > 0
+
+        delivery_metrics = self._delivery_latency_metrics(run_rec)
+        signals['slow_delivery'] = delivery_metrics['delivery_slow']
+
+        score = 0.0
+        if crashed:
+            score = 1.0
+        else:
+            if hung:
+                score += 0.55
+            if spiked:
+                score += 0.25
+            if signals['cpu_sustained']:
+                score += 0.20
+            if signals['cpu_near_spike']:
+                score += min(0.15, 0.05 * near_spike_count)
+            if signals['slow_delivery']:
+                score += 0.15
+
+        score = max(0.0, min(1.0, round(score, 3)))
+        return score, {
+            **signals,
+            'near_spike_events': near_spike_count,
+            'sustained_cpu_events': sustained_count,
+            **delivery_metrics,
+        }
+
+    def _select_stability_payloads(self) -> List[Dict]:
+        if not self.stability_mode:
+            return []
+
+        selected = []
+        for r in self.probe_results:
+            stability = float(r.get('stability_impact_score', 0.0) or 0.0)
+            if stability >= self.stability_threshold:
+                rec = dict(r)
+                rec['stability_selected'] = True
+                selected.append(rec)
+
+        self.log(
+            f"Stability mode selected {len(selected)} payloads "
+            f"(threshold={self.stability_threshold:.2f})",
+            'INFO'
+        )
+        return selected
+
+    def _parse_iso(self, value: Optional[str]) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(value)
+        except Exception:
+            return None
+
+    def _load_inspector_crashes(self) -> List[Dict]:
+        path = f"crash_inspector_{self.session_id}.json"
+        if not os.path.exists(path):
+            return []
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            return data.get('crashes', [])
+        except Exception:
+            return []
+
+    def _flatten_deliveries(self) -> List[Dict]:
+        runs = []
+        if self.crasher and hasattr(self.crasher, 'delivery_log'):
+            runs = getattr(self.crasher, 'delivery_log') or []
+
+        out = []
+        for run in runs:
+            for d in run.get('deliveries', []):
+                out.append({
+                    'run_timestamp': run.get('timestamp'),
+                    'run_payload_id': run.get('payload_id'),
+                    **d,
+                })
+        return out
+
+    def _build_crash_correlation(self) -> List[Dict]:
+        if not self.monitor:
+            return []
+
+        deliveries = self._flatten_deliveries()
+        inspector_crashes = self._load_inspector_crashes()
+        crash_events = [e for e in self.monitor.events if e.get('kind') == 'CRASH']
+
+        correlated = []
+        for event in crash_events:
+            payload_id = event.get('active_payload_id')
+            crash_ts = self._parse_iso(event.get('timestamp'))
+            candidates = [d for d in deliveries if d.get('payload_id') == payload_id or d.get('run_payload_id') == payload_id]
+
+            best = None
+            best_delta = None
+
+            if candidates and crash_ts:
+                for d in candidates:
+                    dts = self._parse_iso(d.get('timestamp'))
+                    if not dts:
+                        continue
+                    delta = abs((crash_ts - dts).total_seconds())
+                    if best_delta is None or delta < best_delta:
+                        best = d
+                        best_delta = delta
+            elif candidates:
+                best = candidates[-1]
+
+            inspector_match = None
+            inspector_delta = None
+            for c in inspector_crashes:
+                if c.get('payload_id') != payload_id:
+                    continue
+                if not crash_ts:
+                    inspector_match = c
+                    break
+                its = self._parse_iso(c.get('timestamp'))
+                if not its:
+                    continue
+                d = abs((crash_ts - its).total_seconds())
+                if inspector_delta is None or d < inspector_delta:
+                    inspector_delta = d
+                    inspector_match = c
+
+            confidence = 'low'
+            if best and best.get('process_alive') is False:
+                confidence = 'high'
+            elif best_delta is not None and best_delta <= 1.0:
+                confidence = 'high'
+            elif best_delta is not None and best_delta <= CRASH_ATTR_WINDOW_SEC:
+                confidence = 'medium'
+
+            correlated.append({
+                'session_id': self.session_id,
+                'event_kind': 'CRASH',
+                'event_timestamp': event.get('timestamp'),
+                'payload_id': payload_id,
+                'field_id': best.get('field_id') if best else None,
+                'field_name': best.get('field_name') if best else None,
+                'field_index': best.get('field_index') if best else None,
+                'field_class': best.get('field_class') if best else None,
+                'write_method': best.get('method') if best else None,
+                'delivery_timestamp': best.get('timestamp') if best else None,
+                'delivery_delta_sec': round(best_delta, 3) if best_delta is not None else None,
+                'confidence': confidence,
+                'inspector': {
+                    'exception_code': inspector_match.get('exception_code'),
+                    'exception_address': inspector_match.get('exception_address'),
+                    'crash_offset': inspector_match.get('crash_offset'),
+                } if inspector_match else None,
+            })
+
+        return correlated
 
     # ─────────────────────────────────────────────────────────────────────────
     # PHASE 2 — TRIAGE
@@ -802,12 +1020,28 @@ class Fuzzer:
         banner("PHASE 4 — REPORT", char='-')
 
         monitor_report = self.monitor.save_report() if self.monitor else None
+        self.crash_correlation = self._build_crash_correlation()
+        correlation_path = f"crash_correlation_{self.session_id}.json"
+        with open(correlation_path, 'w', encoding='utf-8') as f:
+            json.dump(sanitize_for_json({
+                'session_id': self.session_id,
+                'generated_at': ts(),
+                'total_crashes': len(self.crash_correlation),
+                'correlations': self.crash_correlation,
+            }), f, indent=2, ensure_ascii=False)
+        self.log(f"Crash correlation saved: {correlation_path}", 'OK')
 
         self.report = {
             'session_id':       self.session_id,
             'app':              self.window_title,
             'commit_method':    self.commit_method,
             'timestamp':        ts(),
+            'stability_mode': {
+                'enabled': self.stability_mode,
+                'threshold': self.stability_threshold,
+                'budget': self.stability_budget,
+                'selected_payloads': len(self.stability_selected),
+            },
             'probe': {
                 'total':   len(self.probe_results),
                 'crashes': len(self.triage_results.get('crash',   [])),
@@ -829,6 +1063,11 @@ class Fuzzer:
                 ],
             },
             'monitor_report': monitor_report,
+            'crash_correlation': {
+                'path': correlation_path,
+                'total': len(self.crash_correlation),
+                'results': self.crash_correlation,
+            },
         }
 
         path = f"fuzz_report_{self.session_id}.json"
@@ -892,6 +1131,15 @@ class Fuzzer:
             # Phase 2
             interesting = self.phase_triage()
 
+            if self.stability_mode:
+                stability_candidates = self._select_stability_payloads()
+                self.stability_selected = stability_candidates
+                existing_ids = {r.get('payload_id') for r in interesting}
+                for cand in stability_candidates:
+                    if cand.get('payload_id') not in existing_ids:
+                        interesting.append(cand)
+                        existing_ids.add(cand.get('payload_id'))
+
             # ── Adaptive mutation — runs between triage and amplify ────────
             if self.adaptive and _MUTATOR_OK and interesting:
                 self.log("Adaptive mutation enabled — generating mutations", 'INFO')
@@ -899,8 +1147,17 @@ class Fuzzer:
                     self.mutator = AdaptiveMutator(
                         session_id = self.session_id,
                         verbose    = self.verbose,
+                        budget_mode = self.stability_budget,
                     )
-                    self.mutator.ingest_probe_results(self.probe_results)
+                    selected_ids = {r.get('payload_id') for r in self.stability_selected}
+                    probe_for_mutator = []
+                    for r in self.probe_results:
+                        rec = dict(r)
+                        if rec.get('payload_id') in selected_ids:
+                            rec['stability_selected'] = True
+                        probe_for_mutator.append(rec)
+
+                    self.mutator.ingest_probe_results(probe_for_mutator)
 
                     mutations = self.mutator.generate_mutations()
                     self.log(
@@ -1034,6 +1291,20 @@ def main():
             'Generates mutated payloads based on probe results. '
             'Requires adaptive_mutator.py.'
         ))
+    parser.add_argument('--stability-mode',
+        action='store_true',
+        help=(
+            'Prioritize near-crash payloads for mutation even when they do not crash. '
+            'Uses hangs, CPU near-spikes/sustained high events, and slowdown signals.'
+        ))
+    parser.add_argument('--stability-threshold',
+        type=float,
+        default=DEFAULT_STABILITY_THRESHOLD,
+        help=f'Stability impact threshold for near-crash selection (default: {DEFAULT_STABILITY_THRESHOLD})')
+    parser.add_argument('--stability-budget',
+        choices=['conservative', 'balanced', 'aggressive'],
+        default='balanced',
+        help='Mutation intensity for stability-selected payloads (default: balanced)')
     # ── CLI mode flags (--framework cli only) ────────────────────────────────
     parser.add_argument('--cli-mode',
         choices=['auto', 'argv', 'stdin', 'file', 'socket'],
@@ -1101,6 +1372,9 @@ def main():
         cli_cmd_template = args.cli_cmd_template,
         inspect          = args.inspect,
         adaptive         = args.adaptive,
+        stability_mode   = args.stability_mode,
+        stability_threshold = args.stability_threshold,
+        stability_budget = args.stability_budget,
     )
 
     fuzzer.run(args.payloads)

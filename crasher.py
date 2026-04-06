@@ -624,6 +624,8 @@ class Crasher:
         record = {
             'payload_id':    payload_id,
             'field_id':      fid,
+            'field_index':   field.get('index'),
+            'field_name':    field.get('name') or fid,
             'field_class':   field['class'],
             'field_limit':   field['field_limit'],
             'payload_size':  len(payload),

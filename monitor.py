@@ -45,6 +45,9 @@ HANG_TIMEOUT_MS   = 500
 POLL_INTERVAL     = 0.25    # seconds between health checks
 CPU_SPIKE_THRESH  = 50.0    # CPU% considered a spike
 CPU_WINDOW        = 4       # samples to average for spike detection
+CPU_NEAR_THRESH   = 35.0    # CPU% considered near-spike (stability signal)
+CPU_SUSTAINED_MIN = 40.0    # Sustained high CPU threshold
+CPU_SUSTAINED_SAMPLES = 3   # consecutive samples for sustained-high event
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -170,6 +173,9 @@ class ProcessMonitor:
         # State tracking
         self._was_alive    = True
         self._was_hung     = False
+        self._hang_started_at: Optional[float] = None
+        self._sustained_high_active = False
+        self._last_near_spike_poll = -999999
         self._active_payload_id: Optional[str] = None
 
         # Summary stats
@@ -178,6 +184,8 @@ class ProcessMonitor:
             'crashes_detected':   0,
             'hangs_detected':     0,
             'cpu_spikes':         0,
+            'cpu_near_spikes':    0,
+            'cpu_sustained_high': 0,
             'max_cpu':            0.0,
             'avg_cpu':            0.0,
             'monitoring_start':   ts(),
@@ -271,6 +279,7 @@ class ProcessMonitor:
 
         if hung and not self._was_hung:
             self.stats['hangs_detected'] += 1
+            self._hang_started_at = time.time()
             self._record_event('HANG', {
                 'hwnd':    self.hwnd,
                 'message': 'Window not responding to SendMessageTimeout',
@@ -281,11 +290,16 @@ class ProcessMonitor:
                 'HANG'
             )
         elif not hung and self._was_hung:
+            hang_duration_ms = None
+            if self._hang_started_at:
+                hang_duration_ms = int((time.time() - self._hang_started_at) * 1000)
             self._record_event('HANG_RESOLVED', {
                 'hwnd':    self.hwnd,
                 'message': 'Window resumed responding',
+                'hang_duration_ms': hang_duration_ms,
             })
             self.log("Window resumed responding", 'OK')
+            self._hang_started_at = None
 
         self._was_hung = hung
 
@@ -308,6 +322,7 @@ class ProcessMonitor:
                 avg = sum(self._cpu_samples) / len(self._cpu_samples)
                 if avg >= CPU_SPIKE_THRESH:
                     self.stats['cpu_spikes'] += 1
+                    self._sustained_high_active = False
                     self._record_event('CPU_SPIKE', {
                         'cpu_avg':    round(avg, 2),
                         'cpu_sample': round(cpu, 2),
@@ -320,6 +335,30 @@ class ProcessMonitor:
                     )
                     # Reset samples after spike to avoid repeated events
                     self._cpu_samples.clear()
+                else:
+                    polls_since_near = self.stats['total_polls'] - self._last_near_spike_poll
+                    if avg >= CPU_NEAR_THRESH and polls_since_near >= CPU_WINDOW:
+                        self.stats['cpu_near_spikes'] += 1
+                        self._last_near_spike_poll = self.stats['total_polls']
+                        self._record_event('CPU_NEAR_SPIKE', {
+                            'cpu_avg':    round(avg, 2),
+                            'cpu_sample': round(cpu, 2),
+                            'threshold':  CPU_NEAR_THRESH,
+                        })
+
+                    if len(self._cpu_samples) >= CPU_SUSTAINED_SAMPLES:
+                        tail = self._cpu_samples[-CPU_SUSTAINED_SAMPLES:]
+                        sustained = all(x >= CPU_SUSTAINED_MIN for x in tail)
+                        if sustained and not self._sustained_high_active:
+                            self._sustained_high_active = True
+                            self.stats['cpu_sustained_high'] += 1
+                            self._record_event('CPU_SUSTAINED_HIGH', {
+                                'samples': [round(x, 2) for x in tail],
+                                'threshold': CPU_SUSTAINED_MIN,
+                                'sample_count': CPU_SUSTAINED_SAMPLES,
+                            })
+                        elif not sustained:
+                            self._sustained_high_active = False
 
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
@@ -383,6 +422,8 @@ class ProcessMonitor:
             'crash_events': [e for e in self.events if e['kind'] == 'CRASH'],
             'hang_events':  [e for e in self.events if e['kind'] == 'HANG'],
             'spike_events': [e for e in self.events if e['kind'] == 'CPU_SPIKE'],
+            'near_spike_events': [e for e in self.events if e['kind'] == 'CPU_NEAR_SPIKE'],
+            'sustained_cpu_events': [e for e in self.events if e['kind'] == 'CPU_SUSTAINED_HIGH'],
         }
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(sanitize_for_json(out), f, indent=2)
@@ -399,6 +440,8 @@ class ProcessMonitor:
         print(f"  Crashes detected: {self.stats['crashes_detected']}")
         print(f"  Hangs detected  : {self.stats['hangs_detected']}")
         print(f"  CPU spikes      : {self.stats['cpu_spikes']}")
+        print(f"  CPU near-spikes : {self.stats['cpu_near_spikes']}")
+        print(f"  CPU sustained   : {self.stats['cpu_sustained_high']}")
         print(f"  Max CPU         : {self.stats['max_cpu']}%")
         print(f"  Avg CPU         : {self.stats['avg_cpu']}%")
 

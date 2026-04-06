@@ -1265,8 +1265,11 @@ class ElectronCrasher:
         record = {
             'payload_id':    payload_id,
             'field_id':      fid,
+            'field_index':   field.get('index'),
+            'field_name':    field.get('raw', {}).get('name') or fid,
             'field_class':   field['class'],
             'field_limit':   field['field_limit'],
+            'field_selector': field.get('selector'),
             'payload_size':  len(payload),
             'commit_method': commit_method,
             'method':        None,

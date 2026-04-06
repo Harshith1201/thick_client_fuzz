@@ -61,6 +61,13 @@ OUTCOME_SCORES = {
 # How many mutations to generate per interesting payload
 MUTATIONS_PER_PAYLOAD = 8
 
+# Additional mutations for stability-selected seeds by budget mode
+STABILITY_MUTATION_BONUS = {
+    'conservative': 2,
+    'balanced': 4,
+    'aggressive': 8,
+}
+
 # Mutation operation weights — higher = more likely to be chosen
 MUTATION_WEIGHTS = {
     'byte_flip':       10,
@@ -254,9 +261,10 @@ class AdaptiveMutator:
     Learns which categories are productive and weights future mutations.
     """
 
-    def __init__(self, session_id: str, verbose: bool = True):
+    def __init__(self, session_id: str, verbose: bool = True, budget_mode: str = 'balanced'):
         self.session_id = session_id
         self.verbose    = verbose
+        self.budget_mode = budget_mode if budget_mode in STABILITY_MUTATION_BONUS else 'balanced'
 
         # Category scores — accumulated across rounds
         self.category_scores: Dict[str, float] = {}
@@ -269,6 +277,9 @@ class AdaptiveMutator:
 
         # Crash thresholds from amplify phase (payload_id → threshold)
         self.thresholds: Dict[str, int] = {}
+
+        # Payload IDs selected by stability mode (near-crash behavior)
+        self.stability_selected_ids = set()
 
         # Round counter
         self.round = 0
@@ -303,8 +314,13 @@ class AdaptiveMutator:
                 'nothing', 0
             )
 
-            if score > 0:
+            if score > 0 or result.get('stability_selected'):
                 self.interesting.append(result)
+
+            if result.get('stability_selected'):
+                pid = result.get('payload_id')
+                if pid:
+                    self.stability_selected_ids.add(pid)
 
             # Update category score
             cat = get_category(result.get('payload_id', ''))
@@ -431,8 +447,12 @@ class AdaptiveMutator:
             if other_results:
                 second = random.choice(other_results).get('amplify_seed', '')
 
+            mutation_count = MUTATIONS_PER_PAYLOAD
+            if pid in self.stability_selected_ids:
+                mutation_count += STABILITY_MUTATION_BONUS.get(self.budget_mode, 4)
+
             # Generate N mutations per payload
-            for i in range(MUTATIONS_PER_PAYLOAD):
+            for i in range(mutation_count):
                 # Weight mutation ops by category
                 op = weighted_choice(MUTATION_WEIGHTS)
 
@@ -465,9 +485,16 @@ class AdaptiveMutator:
                 unique.append(m)
 
         self.mutations = unique
+        attempted = 0
+        for base_result in self.interesting:
+            base_pid = base_result.get('payload_id', '')
+            attempted += MUTATIONS_PER_PAYLOAD
+            if base_pid in self.stability_selected_ids:
+                attempted += STABILITY_MUTATION_BONUS.get(self.budget_mode, 4)
+
         self.log(
             f"Generated {len(self.mutations)} unique mutations "
-            f"({len(self.interesting) * MUTATIONS_PER_PAYLOAD - len(unique)} deduplicated)",
+            f"({max(0, attempted - len(unique))} deduplicated)",
             'OK'
         )
         return self.mutations
